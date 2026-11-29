@@ -172,3 +172,13 @@ def test_private_hosts_are_refused(host):
 def test_missing_database_name_is_rejected_before_connecting():
     with pytest.raises(core.ConfigurationError, match="Database name"):
         core.connect_database(host="db.example.com", port="3306", user="u", password="p", database=" ")
+
+
+def test_provider_error_text_is_shown_for_bad_requests(monkeypatch):
+    import io as _io
+    from urllib.error import HTTPError
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    body = _io.BytesIO(b'{"error":{"message":"The model `x` has been decommissioned."}}')
+    monkeypatch.setattr(core, "urlopen", lambda *_a, **_k: (_ for _ in ()).throw(HTTPError("u", 400, "Bad", {}, body)))
+    with pytest.raises(core.LLMError, match="decommissioned"):
+        core.call_groq([])

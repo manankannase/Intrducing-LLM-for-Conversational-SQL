@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import os
+import sys
 import socket
 import time
 from dataclasses import dataclass, field
@@ -20,6 +22,13 @@ import mysql.connector
 from query_guard import UnsafeQueryError, validate_read_only_sql
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+log = logging.getLogger("conversational_sql")
+if not log.handlers:  # operator-facing details go to stderr (platform logs), never to the UI
+    _handler = logging.StreamHandler(sys.stderr)
+    _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    log.addHandler(_handler)
+    log.setLevel(logging.INFO)
+    log.propagate = False
 MAX_ROWS = 100
 STATEMENT_TIMEOUT_MS = 5000
 MAX_SCHEMA_COLUMNS = 600
@@ -152,6 +161,16 @@ def load_schema(connection, database: str) -> str:
     return "\n".join(lines)
 
 
+def _provider_message(exc: HTTPError) -> str:
+    """The provider's own error text (e.g. a retired model), without request data or the key."""
+    try:
+        body = json.loads(exc.read() or b"{}")
+        message = body.get("error", {}).get("message", "") if isinstance(body, dict) else ""
+    except (ValueError, AttributeError, OSError):
+        message = ""
+    return " ".join(str(message).split())[:200]
+
+
 def call_groq(messages: list[dict[str, str]], *, retries: int = 2) -> str:
     """Call Groq's OpenAI-compatible chat completion endpoint (retries rate limits and 5xx)."""
     api_key = os.getenv("GROQ_API_KEY", "").strip()
@@ -178,6 +197,8 @@ def call_groq(messages: list[dict[str, str]], *, retries: int = 2) -> str:
                 raise TypeError("content is not text")
             return content.strip()
         except HTTPError as exc:
+            detail = _provider_message(exc)
+            log.warning("Groq HTTP %s (attempt %s): %s", exc.code, attempt + 1, detail or exc.reason)
             if exc.code in (401, 403):
                 raise ConfigurationError("The GROQ_API_KEY was rejected by the provider.") from exc
             if (exc.code == 429 or exc.code >= 500) and attempt < retries:
@@ -185,8 +206,11 @@ def call_groq(messages: list[dict[str, str]], *, retries: int = 2) -> str:
                 continue
             if exc.code == 429:
                 raise LLMError("The language model is busy (rate limit). Wait a few seconds and try again.") from exc
+            if exc.code in (400, 404, 422) and detail:
+                raise LLMError(f"The language model provider rejected the request: {detail}") from exc
             raise LLMError("The language model service could not complete the request.") from exc
         except (URLError, TimeoutError, KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
+            log.warning("Groq call failed: %s: %s", type(exc).__name__, getattr(exc, "reason", exc))
             raise LLMError("The language model service could not complete the request.") from exc
     raise LLMError("The language model service could not complete the request.")
 
