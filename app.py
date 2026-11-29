@@ -78,7 +78,7 @@ def schema_tables(schema: str) -> dict[str, list[tuple[str, str]]]:
         if "." in line and " (" in line:
             name, kind = line.split(" (", 1)
             table, column = name.split(".", 1)
-            tables[table].append((column, kind.rstrip(")")))
+            tables[table].append((column, kind.rstrip(")").split(";")[0]))  # type only
     return tables
 
 

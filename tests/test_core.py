@@ -208,3 +208,40 @@ def test_retired_model_switches_to_an_available_one(monkeypatch):
     assert sent == ["llama-3.1-8b-instant", "llama-3.3-70b-versatile"]
     assert core.call_groq([]) == "SELECT 1" and sent[-1] == "llama-3.3-70b-versatile"  # choice is remembered
     monkeypatch.setattr(core, "_fallback_model", None)
+
+
+class SchemaConnection:
+    """INFORMATION_SCHEMA rows first, then DISTINCT samples keyed by column name."""
+
+    def __init__(self, columns, samples):
+        self.columns, self.samples = columns, samples
+
+    def cursor(self, **_kwargs):
+        outer = self
+
+        class Cursor:
+            def execute(self, query, params=None):
+                self.query = query
+
+            def fetchall(self):
+                if "INFORMATION_SCHEMA" in self.query:
+                    return outer.columns
+                column = self.query.split("`")[1]
+                return [(v,) for v in outer.samples[column]]
+
+            def close(self):
+                pass
+
+        return Cursor()
+
+
+def test_schema_lists_values_of_short_text_columns_and_comments():
+    connection = SchemaConnection(
+        [("students", "id", "int", "PRI", ""), ("students", "program", "varchar", "", ""),
+         ("students", "name", "varchar", "", ""), ("enrollments", "grade", "char", "", "FR = fail")],
+        {"program": ["B.Tech", "PhD"], "name": [f"n{i}" for i in range(20)], "grade": ["AA", "FR"]})
+    schema = core.load_schema(connection, "college").splitlines()
+    assert schema[0] == "students.id (int, primary key)"
+    assert schema[1] == "students.program (varchar; values: 'B.Tech', 'PhD')"
+    assert schema[2] == "students.name (varchar)"  # too many distinct values: not listed
+    assert schema[3] == "enrollments.grade (char; FR = fail; values: 'AA', 'FR')"

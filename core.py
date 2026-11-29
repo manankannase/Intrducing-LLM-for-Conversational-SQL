@@ -35,6 +35,9 @@ STATEMENT_TIMEOUT_MS = 5000
 MAX_SCHEMA_COLUMNS = 600
 MAX_RESULT_CHARS = 8000
 HISTORY_TURNS = 10
+SAMPLE_MAX_VALUES = 12
+SAMPLE_MAX_COLUMNS = 40
+SAMPLE_TIME_BUDGET_S = 4.0
 
 
 class ConfigurationError(RuntimeError):
@@ -135,13 +138,35 @@ def ensure_connected(connection) -> None:
         raise friendly_db_error(exc) from exc
 
 
+def _quote_identifier(name: str) -> str:
+    return "`" + str(name).replace("`", "``") + "`"
+
+
+def _sample_values(connection, table: str, column: str) -> list[str] | None:
+    """Distinct values of a short text column (None if it has many values or cannot be read)."""
+    cursor = connection.cursor()
+    try:
+        cursor.execute(f"SELECT DISTINCT {_quote_identifier(column)} FROM {_quote_identifier(table)} "
+                       f"WHERE {_quote_identifier(column)} IS NOT NULL LIMIT {SAMPLE_MAX_VALUES + 1}")
+        values = [str(row[0])[:40] for row in cursor.fetchall()]
+    except mysql.connector.Error:
+        return None
+    finally:
+        cursor.close()
+    return values if 0 < len(values) <= SAMPLE_MAX_VALUES else None
+
+
 def load_schema(connection, database: str) -> str:
-    """Return a compact schema description: one ``table.column (type[, key])`` line per column."""
+    """Return one ``table.column (type[, key][; comment][; values: ...])`` line per column.
+
+    Short text columns (at most 12 distinct values) list their values, so the model writes
+    ``code = 'CSE'`` or ``grade = 'FR'`` instead of guessing. Sampling has a time budget.
+    """
     cursor = connection.cursor()
     try:
         cursor.execute(
             """
-            SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, COLUMN_KEY
+            SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, COLUMN_KEY, COLUMN_COMMENT
             FROM INFORMATION_SCHEMA.COLUMNS
             WHERE TABLE_SCHEMA = %s
             ORDER BY TABLE_NAME, ORDINAL_POSITION
@@ -156,9 +181,24 @@ def load_schema(connection, database: str) -> str:
     if not rows:
         raise ConfigurationError("No tables were found in the selected database.")
     keys = {"PRI": ", primary key", "MUL": ", indexed", "UNI": ", unique"}
-    lines = [f"{row[0]}.{row[1]} ({row[2]}{keys.get(row[3] if len(row) > 3 else '', '')})" for row in rows]
-    if len(lines) > MAX_SCHEMA_COLUMNS:
-        lines = lines[:MAX_SCHEMA_COLUMNS] + ["(schema truncated)"]
+    deadline, sampled = time.monotonic() + SAMPLE_TIME_BUDGET_S, 0
+    lines = []
+    for row in rows[:MAX_SCHEMA_COLUMNS]:
+        table, column, data_type = row[0], row[1], row[2]
+        key = row[3] if len(row) > 3 else ""
+        comment = " ".join(str(row[4] or "").split())[:120] if len(row) > 4 else ""
+        line = f"{table}.{column} ({data_type}{keys.get(key or '', '')}"
+        if comment:
+            line += f"; {comment}"
+        if str(data_type).lower() in ("char", "varchar", "enum", "set") and key != "PRI" \
+                and sampled < SAMPLE_MAX_COLUMNS and time.monotonic() < deadline:
+            sampled += 1
+            values = _sample_values(connection, table, column)
+            if values:
+                line += "; values: " + ", ".join("'" + v.replace("'", "''") + "'" for v in values)
+        lines.append(line + ")")
+    if len(rows) > MAX_SCHEMA_COLUMNS:
+        lines.append("(schema truncated)")
     return "\n".join(lines)
 
 
@@ -270,7 +310,8 @@ Recent conversation:
 {history_text(history)}
 
 Question: {question}
-Return exactly one MySQL SELECT query. Use only listed tables and columns. Prefer aggregates
+Return exactly one MySQL SELECT query. Use only listed tables and columns. When a column lists its
+values, compare against those exact values. Prefer aggregates
 (COUNT, SUM, AVG) in SQL over returning many rows. No markdown, no explanation."""
     raw_sql = call_groq([
         {
