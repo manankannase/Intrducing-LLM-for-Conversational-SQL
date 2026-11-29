@@ -69,3 +69,106 @@ def test_execute_query_revalidates_and_limits_results():
 def test_invalid_port_is_rejected_before_connection():
     with pytest.raises(core.ConfigurationError, match="port"):
         core.connect_database(host="localhost", port="invalid", user="u", password="p", database="d")
+
+
+class ErrorCursor(FakeCursor):
+    def __init__(self, errno):
+        super().__init__([])
+        self.errno = errno
+
+    def execute(self, query, params=None):
+        raise core.mysql.connector.Error(msg="secret host detail", errno=self.errno)
+
+
+def answer_with(monkeypatch, replies, connection=None):
+    """Run the whole pipeline with scripted model replies (SQL first, explanation second)."""
+    replies = list(replies)
+
+    def fake_call(messages, **_kwargs):
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(core, "call_groq", fake_call)
+    monkeypatch.setattr(core, "ensure_connected", lambda _connection: None)
+    return core.answer_question(connection or FakeConnection([{"n": 1}]), "t.n (int)", "how many?", [])
+
+
+def test_pipeline_happy_path(monkeypatch):
+    answer = answer_with(monkeypatch, ["SELECT n FROM t", "There is one."])
+    assert (answer.stage, answer.sql, answer.rows, answer.explanation) == \
+        ("done", "SELECT n FROM t LIMIT 100", [{"n": 1}], "There is one.")
+    assert answer.error is None and set(answer.timings) == {"generate", "execute", "explain"}
+
+
+def test_pipeline_stops_at_guard_and_keeps_model_output(monkeypatch):
+    connection = FakeConnection([])
+    answer = answer_with(monkeypatch, ["DROP TABLE t"], connection)
+    assert answer.stage == "guard" and answer.raw_sql == "DROP TABLE t" and answer.sql is None
+    assert connection.cursor_instance.query is None  # nothing reached the database
+
+
+def test_pipeline_keeps_rows_when_explanation_fails(monkeypatch):
+    answer = answer_with(monkeypatch, ["SELECT n FROM t", core.LLMError("down")])
+    assert answer.stage == "explain" and answer.rows == [{"n": 1}] and "summary could not be generated" in answer.error
+
+
+def test_empty_result_is_explained_without_calling_the_model(monkeypatch):
+    answer = answer_with(monkeypatch, ["SELECT n FROM t"], FakeConnection([]))
+    assert answer.stage == "done" and "no rows" in answer.explanation
+
+
+@pytest.mark.parametrize("errno, text", [(1054, "column that does not exist"), (3024, "5 seconds"),
+                                         (1969, "5 seconds"), (1142, "not allowed"), (9999, "could not run")])
+def test_database_errors_become_safe_messages(monkeypatch, errno, text):
+    connection = FakeConnection([])
+    connection.cursor_instance = ErrorCursor(errno)
+    answer = answer_with(monkeypatch, ["SELECT n FROM t"], connection)
+    assert answer.stage == "execute" and text in answer.error and "secret" not in answer.error
+
+
+def test_history_includes_previous_sql_for_follow_ups():
+    text = core.history_text([{"role": "user", "content": "count by program"},
+                              {"role": "assistant", "content": "3 programs", "sql": "SELECT program FROM s"}])
+    assert "(SQL used: SELECT program FROM s)" in text
+
+
+def test_binary_values_are_not_sent_raw():
+    rows = core.execute_query(FakeConnection([{"blob": b"\x00\x01"}]), "SELECT blob FROM t")
+    assert rows == [{"blob": "<binary, 2 bytes>"}]
+
+
+def test_rate_limit_is_retried_then_reported(monkeypatch):
+    from urllib.error import HTTPError
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    monkeypatch.setattr(core.time, "sleep", lambda _s: None)
+    calls = []
+
+    def limited(*_args, **_kwargs):
+        calls.append(1)
+        raise HTTPError("u", 429, "Too Many Requests", {}, None)
+
+    monkeypatch.setattr(core, "urlopen", limited)
+    with pytest.raises(core.LLMError, match="rate limit"):
+        core.call_groq([])
+    assert len(calls) == 3
+
+
+def test_rejected_api_key_is_a_configuration_error(monkeypatch):
+    from urllib.error import HTTPError
+    monkeypatch.setenv("GROQ_API_KEY", "bad")
+    monkeypatch.setattr(core, "urlopen", lambda *_a, **_k: (_ for _ in ()).throw(HTTPError("u", 401, "no", {}, None)))
+    with pytest.raises(core.ConfigurationError, match="rejected"):
+        core.call_groq([])
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "10.0.0.5", "192.168.1.10", "169.254.169.254", "::1"])
+def test_private_hosts_are_refused(host):
+    with pytest.raises(core.ConfigurationError, match="Private or local"):
+        core.check_public_host(host)
+
+
+def test_missing_database_name_is_rejected_before_connecting():
+    with pytest.raises(core.ConfigurationError, match="Database name"):
+        core.connect_database(host="db.example.com", port="3306", user="u", password="p", database=" ")

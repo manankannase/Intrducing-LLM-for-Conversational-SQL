@@ -1,56 +1,88 @@
 # Conversational SQL
 
-Secure natural-language analytics for MySQL. Ask questions in plain English; the application generates a read-only SQL query, validates it, executes it with a row limit, and explains the result.
+Ask a MySQL database questions in plain English. An LLM writes one query, a deterministic
+guard decides whether it may run, the database executes it in a read-only session, and the
+app shows the answer, the rows, and the exact SQL that ran.
 
-## Safety model
+## Pipeline
 
-- Only one SQL statement is accepted.
-- Only `SELECT`-style queries are accepted.
-- Mutating operations such as `INSERT`, `UPDATE`, `DELETE`, `DROP`, and `ALTER` are rejected.
-- Queries without a limit receive `LIMIT 100`.
-- Connection failures and query failures are shown without exposing credentials or stack traces.
-- Use a database account with `SELECT` permissions only.
+```
+question ─┬─> prompt (schema from INFORMATION_SCHEMA + last 10 turns, incl. their SQL)
+          │        └─> Groq LLM (temperature 0) ─> raw SQL (untrusted)
+          │                                         └─> query_guard ── unsafe ─> shown as "blocked", never executed
+          │                                                  └─ safe ─> MySQL (read-only session, 5 s limit, ≤100 rows)
+          └──────────────────────────────────────────────────────────────> LLM explains the rows ─> answer + table + SQL
+```
 
-## Run locally
+| File | Role |
+| --- | --- |
+| `app.py` | Streamlit UI: connection, schema browser, conversation, result cards |
+| `core.py` | Groq client, MySQL access, schema loading, `answer_question()` pipeline, safe error messages |
+| `query_guard.py` | Policy boundary between model output and the database |
+| `demo/seed.py` | Generates `demo/college.sql`, the fictional college database bundled in the image |
+| `docker/` | Bundled MariaDB (MySQL-compatible) config, build-time init, runtime start |
 
-1. Create an environment and install dependencies:
+## Safety model (defence in depth)
 
-   ```bash
-   python -m venv .venv
-   source .venv/bin/activate
-   pip install -r requirements.txt
-   ```
+1. **Guard (AST + text).** The reply is parsed with sqlglot's MySQL dialect. It must be exactly one
+   `SELECT` / `UNION` / `INTERSECT` / `EXCEPT`. Writes, DDL, `INTO` (files or variables), row locks,
+   executable comments and functions such as `SLEEP`, `BENCHMARK`, `LOAD_FILE`, `GET_LOCK` are rejected.
+   String literals are ignored by the text checks, so `REPLACE(...)` or `'a;b'` are not false positives.
+2. **Row limit.** `LIMIT` is added, or capped at 100 (offsets kept). Non-numeric limits are rejected.
+3. **Re-validation.** The SQL that will actually run is parsed and checked again, because normalising
+   can rewrite a statement (sqlglot turns `SELECT 1 INTO @x` into `CREATE TABLE`).
+4. **Database session.** `SET SESSION TRANSACTION READ ONLY` plus a 5-second statement limit
+   (`MAX_EXECUTION_TIME` on MySQL, `max_statement_time` on MariaDB); `fetchmany(100)`.
+5. **Least privilege.** The demo user has `SELECT` on one schema only. Use the same for your own DB.
+6. **Network.** On the public deployment, the "connect your own MySQL" form refuses hosts that
+   resolve to loopback, private or link-local addresses.
+7. **Errors.** Users see fixed messages per MySQL error number, never hostnames, credentials or traces.
 
-2. Copy `.env.example` to `.env` and set `GROQ_API_KEY` plus database settings. Never commit `.env`.
+## Run it
 
-3. Start the application:
+**Docker (same image as the deployment, includes the demo database):**
 
-   ```bash
-   streamlit run app.py
-   ```
+```bash
+docker build -t conversational-sql .
+docker run --rm -p 7860:7860 -e GROQ_API_KEY=your_key conversational-sql
+```
 
-4. Run tests:
+Open http://localhost:7860.
 
-   ```bash
-   pytest -q
-   ```
+**Python, against your own MySQL:**
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements-dev.txt
+cp .env.example .env      # set GROQ_API_KEY and, optionally, AUTO_CONNECT=1 with DB_* values
+streamlit run app.py
+```
+
+To load the demo data into your own MySQL: `mysql -u root -p college < demo/college.sql`.
+
+**Tests:** `pytest -q` (fakes for the database and the LLM; no network or API key needed).
+
+## Deploy (Hugging Face Spaces, Docker)
+
+1. Create a Docker Space on huggingface.co and add `GROQ_API_KEY` under *Settings → Variables and secrets*.
+2. `hf auth login --add-to-git-credential`
+3. `scripts/deploy_hf.sh <hf-username>/<space-name>`
 
 ## Configuration
 
 | Variable | Purpose |
 | --- | --- |
-| `GROQ_API_KEY` | LLM provider key |
-| `GROQ_MODEL` | Groq model name |
-| `DB_HOST` | MySQL host |
-| `DB_PORT` | MySQL port |
-| `DB_USER` | Read-only MySQL user |
-| `DB_PASSWORD` | Local secret; do not commit |
-| `DB_NAME` | Database name |
-
-## Architecture
-
-`app.py` owns the Streamlit UI. `core.py` contains the Groq HTTP client, MySQL access, schema loading, and query workflow. `query_guard.py` is the policy boundary between model output and the database. The application avoids heavy LLM frameworks, reducing dependency conflicts and keeping the execution path inspectable.
+| `GROQ_API_KEY` | LLM provider key (required to answer questions) |
+| `GROQ_MODEL` | Model name, default `llama-3.1-8b-instant` |
+| `GROQ_API_URL` | Override the endpoint (any OpenAI-compatible API) |
+| `AUTO_CONNECT` | `1` connects to `DB_*` on page load (set in the Docker image) |
+| `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME` | Default database; use a SELECT-only user |
+| `ALLOW_PRIVATE_DB_HOSTS` | `1` lets the own-DB form reach private hosts (local development only) |
+| `MAX_QUESTIONS_PER_SESSION` | Per-browser-session cap, default 40 |
 
 ## Limitations
 
-This is a local Streamlit application. A production deployment should add authentication, per-user database permissions, audit logging, rate limits, query cost checks, and an API layer.
+- Accuracy depends on the model; there is no benchmark evaluation (e.g. Spider/BIRD) yet.
+- The guard is a blocklist over a parsed AST; an allowlist of node types would be stricter.
+- A legal but expensive query is stopped by the 5-second limit rather than estimated in advance.
+- The per-session question cap is not a substitute for real authentication and rate limiting.
