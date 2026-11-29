@@ -10,8 +10,9 @@ import ipaddress
 import json
 import logging
 import os
-import sys
+import re
 import socket
+import sys
 import time
 from dataclasses import dataclass, field
 from urllib.error import HTTPError, URLError
@@ -171,38 +172,74 @@ def _provider_message(exc: HTTPError) -> str:
     return " ".join(str(message).split())[:200]
 
 
+# Preferred chat models, best first. Used only when the configured model is gone (providers retire
+# models); the first one the account can access is chosen and kept for the life of the process.
+PREFERRED_MODELS = ("openai/gpt-oss-120b", "llama-3.3-70b-versatile", "openai/gpt-oss-20b", "qwen/qwen3-32b",
+                    "meta-llama/llama-4-maverick-17b-128e-instruct", "meta-llama/llama-4-scout-17b-16e-instruct")
+_NON_CHAT = ("whisper", "tts", "guard", "embed", "orpheus", "playai", "compound", "prompt-guard", "safeguard")
+_THINK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_fallback_model: str | None = None
+
+
+def _groq_headers(api_key: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
+            "User-Agent": "conversational-sql/1.0"}  # urllib's default agent is refused by the API's CDN
+
+
+def pick_available_model(api_key: str, unavailable: str) -> str | None:
+    """Ask the provider which models this key can use and choose a chat model (None if that fails)."""
+    url = os.getenv("GROQ_API_URL", GROQ_URL).rsplit("/chat/completions", 1)[0] + "/models"
+    try:
+        with urlopen(Request(url, headers=_groq_headers(api_key)), timeout=15) as response:
+            models = [m["id"] for m in json.load(response).get("data", []) if m.get("active", True)]
+    except (HTTPError, URLError, TimeoutError, KeyError, TypeError, ValueError) as exc:
+        log.warning("Could not list provider models: %s", exc)
+        return None
+    chat = [m for m in models if m != unavailable and not any(word in m.lower() for word in _NON_CHAT)]
+    for preferred in PREFERRED_MODELS:
+        if preferred in chat:
+            return preferred
+    return sorted(chat)[0] if chat else None
+
+
 def call_groq(messages: list[dict[str, str]], *, retries: int = 2) -> str:
     """Call Groq's OpenAI-compatible chat completion endpoint (retries rate limits and 5xx)."""
+    global _fallback_model
     api_key = os.getenv("GROQ_API_KEY", "").strip()
     if not api_key:
         raise ConfigurationError("GROQ_API_KEY is not set, so questions cannot be answered yet.")
-    payload = json.dumps({
-        "model": os.getenv("GROQ_MODEL", "llama-3.1-8b-instant"),
-        "messages": messages,
-        "temperature": 0,
-    }).encode()
-    request = Request(
-        os.getenv("GROQ_API_URL", GROQ_URL),
-        data=payload,
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
-                 "User-Agent": "conversational-sql/1.0"},
-        method="POST",
-    )
-    for attempt in range(retries + 1):
+    switched = False
+    attempt = 0
+    while True:
+        model = _fallback_model or os.getenv("GROQ_MODEL", "").strip() or "llama-3.1-8b-instant"
+        request = Request(
+            os.getenv("GROQ_API_URL", GROQ_URL),
+            data=json.dumps({"model": model, "messages": messages, "temperature": 0}).encode(),
+            headers=_groq_headers(api_key),
+            method="POST",
+        )
         try:
             with urlopen(request, timeout=30) as response:
                 body = json.load(response)
             content = body["choices"][0]["message"]["content"]
             if not isinstance(content, str):
                 raise TypeError("content is not text")
-            return content.strip()
+            return _THINK.sub("", content).strip()  # reasoning models may prepend <think>...</think>
         except HTTPError as exc:
             detail = _provider_message(exc)
-            log.warning("Groq HTTP %s (attempt %s): %s", exc.code, attempt + 1, detail or exc.reason)
+            log.warning("Groq HTTP %s (model %s, attempt %s): %s", exc.code, model, attempt + 1, detail or exc.reason)
             if exc.code in (401, 403):
                 raise ConfigurationError("The GROQ_API_KEY was rejected by the provider.") from exc
+            retired = exc.code == 404 or any(w in detail.lower() for w in ("does not exist", "decommissioned"))
+            if retired and not switched:
+                replacement = pick_available_model(api_key, model)
+                if replacement:
+                    log.warning("Model %s is unavailable; switching to %s (set GROQ_MODEL to choose)", model, replacement)
+                    _fallback_model, switched = replacement, True
+                    continue
             if (exc.code == 429 or exc.code >= 500) and attempt < retries:
-                time.sleep(1.5 * (attempt + 1))
+                attempt += 1
+                time.sleep(1.5 * attempt)
                 continue
             if exc.code == 429:
                 raise LLMError("The language model is busy (rate limit). Wait a few seconds and try again.") from exc
@@ -212,7 +249,6 @@ def call_groq(messages: list[dict[str, str]], *, retries: int = 2) -> str:
         except (URLError, TimeoutError, KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
             log.warning("Groq call failed: %s: %s", type(exc).__name__, getattr(exc, "reason", exc))
             raise LLMError("The language model service could not complete the request.") from exc
-    raise LLMError("The language model service could not complete the request.")
 
 
 def history_text(history: list[dict]) -> str:

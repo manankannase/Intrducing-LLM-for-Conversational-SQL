@@ -77,7 +77,7 @@ secret, run `hf auth login --add-to-git-credential`, then `scripts/deploy_hf.sh 
 | Variable | Purpose |
 | --- | --- |
 | `GROQ_API_KEY` | LLM provider key (required to answer questions) |
-| `GROQ_MODEL` | Model name, default `llama-3.1-8b-instant` |
+| `GROQ_MODEL` | Model name, default `llama-3.1-8b-instant`; if the provider has retired it, the app picks an available chat model and logs which |
 | `GROQ_API_URL` | Override the endpoint (any OpenAI-compatible API) |
 | `AUTO_CONNECT` | `1` connects to `DB_*` on page load (set in the Docker image) |
 | `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME` | Default database; use a SELECT-only user |

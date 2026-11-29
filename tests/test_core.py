@@ -182,3 +182,29 @@ def test_provider_error_text_is_shown_for_bad_requests(monkeypatch):
     monkeypatch.setattr(core, "urlopen", lambda *_a, **_k: (_ for _ in ()).throw(HTTPError("u", 400, "Bad", {}, body)))
     with pytest.raises(core.LLMError, match="decommissioned"):
         core.call_groq([])
+
+
+def test_retired_model_switches_to_an_available_one(monkeypatch):
+    import io as _io
+    from urllib.error import HTTPError
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    monkeypatch.delenv("GROQ_MODEL", raising=False)
+    monkeypatch.setattr(core, "_fallback_model", None)
+    sent = []
+
+    def fake_urlopen(request, **_kwargs):
+        if request.full_url.endswith("/models"):
+            return FakeResponse(json.dumps({"data": [{"id": "whisper-large-v3"}, {"id": "llama-3.3-70b-versatile"},
+                                                     {"id": "some-other-model"}]}).encode())
+        model = json.loads(request.data)["model"]
+        sent.append(model)
+        if model == "llama-3.1-8b-instant":
+            raise HTTPError("u", 404, "Not Found", {}, _io.BytesIO(
+                b'{"error":{"message":"The model `llama-3.1-8b-instant` does not exist"}}'))
+        return FakeResponse(json.dumps({"choices": [{"message": {"content": "<think>plan</think>\nSELECT 1"}}]}).encode())
+
+    monkeypatch.setattr(core, "urlopen", fake_urlopen)
+    assert core.call_groq([]) == "SELECT 1"
+    assert sent == ["llama-3.1-8b-instant", "llama-3.3-70b-versatile"]
+    assert core.call_groq([]) == "SELECT 1" and sent[-1] == "llama-3.3-70b-versatile"  # choice is remembered
+    monkeypatch.setattr(core, "_fallback_model", None)
