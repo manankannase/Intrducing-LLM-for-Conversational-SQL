@@ -158,6 +158,8 @@ def render_turn(turn: dict) -> None:
         if turn["error"] and stage != "explain":
             tag = {"guard": ("Blocked by the query guard", "warn"), "execute": ("Database error", "err"),
                    "generate": ("Could not generate SQL", "err")}.get(stage, ("Error", "err"))
+            if stage == "guard" and turn["error"].startswith("The model did not return"):
+                tag = ("No query generated", "warn")  # a refusal or prose, not an attack that was stopped
             st.html(f"<div class='status {tag[1]}'><span class='status-tag'>{tag[0]}</span>"
                     f"{html.escape(turn['error'])}</div>")
             shown_sql = turn["sql"] or turn["raw_sql"]
@@ -178,6 +180,8 @@ def render_turn(turn: dict) -> None:
         if rows:
             st.html(f"<div class='mini-label'>Result · {count}</div>")
             st.dataframe(rows, hide_index=True, use_container_width=True)
+        if not turn["sql"]:  # answered without a query (the data cannot answer the question)
+            return
         with st.expander("SQL that ran"):
             st.code(turn["sql"], language="sql", wrap_lines=True)
         st.html(f"<div class='meta'><span class='pill ok'>validated</span><span class='pill'>read-only</span>"

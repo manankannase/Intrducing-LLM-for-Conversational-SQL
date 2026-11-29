@@ -245,3 +245,11 @@ def test_schema_lists_values_of_short_text_columns_and_comments():
     assert schema[1] == "students.program (varchar; values: 'B.Tech', 'PhD')"
     assert schema[2] == "students.name (varchar)"  # too many distinct values: not listed
     assert schema[3] == "enrollments.grade (char; FR = fail; values: 'AA', 'FR')"
+
+
+def test_unanswerable_question_gets_a_note_and_never_reaches_the_database(monkeypatch):
+    connection = FakeConnection([])
+    answer = answer_with(monkeypatch, ["NO_QUERY: The database has no weather data."], connection)
+    assert answer.stage == "done" and answer.sql is None and answer.error is None
+    assert answer.explanation == "This question can't be answered from the connected database. The database has no weather data."
+    assert connection.cursor_instance.query is None
