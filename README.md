@@ -62,11 +62,15 @@ To load the demo data into your own MySQL: `mysql -u root -p college < demo/coll
 
 **Tests:** `pytest -q` (fakes for the database and the LLM; no network or API key needed).
 
-## Deploy (Hugging Face Spaces, Docker)
+## Deploy
 
-1. Create a Docker Space on huggingface.co and add `GROQ_API_KEY` under *Settings → Variables and secrets*.
-2. `hf auth login --add-to-git-credential`
-3. `scripts/deploy_hf.sh <hf-username>/<space-name>`
+**Render (free web service).** `render.yaml` is a Blueprint: in Render choose *New → Blueprint*, pick this
+repository, and enter `GROQ_API_KEY` when asked. Render builds the Dockerfile and sets `PORT`. The image fits
+the free instance (about 170 MB used of 512 MB). Free instances sleep after 15 idle minutes and wake in about
+a minute; at 0.1 CPU each answer takes several seconds to render.
+
+**Hugging Face Spaces (Docker SDK, requires a PRO plan).** Create a Docker Space, add `GROQ_API_KEY` as a
+secret, run `hf auth login --add-to-git-credential`, then `scripts/deploy_hf.sh <hf-username>/<space-name>`.
 
 ## Configuration
 
