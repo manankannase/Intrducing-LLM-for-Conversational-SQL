@@ -1,0 +1,10 @@
+# Render Blueprint: New > Blueprint > pick this repo. Builds the Dockerfile (bundled demo DB).
+services:
+  - type: web
+    name: conversational-sql
+    runtime: docker
+    plan: free
+    healthCheckPath: /_stcore/health
+    envVars:
+      - key: GROQ_API_KEY
+        sync: false   # Render asks for the value when the Blueprint is created
