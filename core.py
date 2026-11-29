@@ -315,6 +315,8 @@ Rules:
 - Use only the listed tables and columns. When a column lists its values, compare against those exact values.
 - If the question asks for records or a list, select those rows (the app shows at most 100).
   If it asks for a total, average, count or ranking, compute it in SQL.
+- For a single 'most', 'least', 'highest' or 'lowest' answer, keep ties: compare with the MAX/MIN
+  (for example HAVING COUNT(*) = (SELECT MAX(...) ...)) instead of ORDER BY ... LIMIT 1.
 - If the question cannot be answered from this schema (unrelated topic, or data that is not stored),
   reply exactly: NO_QUERY: <one short sentence saying why>"""
     raw_sql = call_groq([
